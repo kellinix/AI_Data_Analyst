@@ -1,4 +1,4 @@
-# Zephyr — AI Dashboard Generator
+# Vesquiri — AI Dashboard Generator
 
 **Turn a raw spreadsheet into a complete, evidence-grounded executive analysis — KPIs, charts, forecasts, anomalies, a Decision Feed, and a natural-language chat interface — in seconds, with zero configuration.**
 
