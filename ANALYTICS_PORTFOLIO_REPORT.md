@@ -1,4 +1,4 @@
-# Analytics Portfolio Report — Zephyr (AI Dashboard Generator)
+# Analytics Portfolio Report — Vesquiri (AI Dashboard Generator)
 
 > Self-assessment produced as part of a documentation and code-quality
 > review targeted at Senior Data Analyst / Analytics Engineer / AI Data
