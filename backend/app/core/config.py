@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     )
 
     # ── App ────────────────────────────────────────────────────────────────
-    app_name: str = "InsightFlow"
+    app_name: str = "Vesquiri"
     app_version: str = "1.0.0"
     environment: Literal["development", "staging", "production"] = Field(
         default="development",
@@ -222,8 +222,25 @@ class Settings(BaseSettings):
     stripe_secret_key: str = ""
     stripe_webhook_secret: str = ""
     stripe_pro_price_id: str = ""
+    stripe_weekly_price_id: str = ""
+    stripe_portal_configuration_id: str = ""
+    stripe_payment_method_configuration_id: str = ""
     stripe_enterprise_price_id: str = ""
     stripe_billing_enabled: bool = False
+    # Native billing stays closed until verified store configuration is deployed.
+    app_store_billing_enabled: bool = False
+    play_store_billing_enabled: bool = False
+    store_bundle_id: str = "com.zephyr.analytics"
+    app_store_app_id: int = 6829941087
+    app_store_key_id: str = ""
+    app_store_issuer_id: str = ""
+    app_store_private_key: str = ""
+    google_play_service_account_json: str = ""
+    store_token_encryption_key: str = ""
+    store_sandbox_user_ids: list[str] = []
+    google_play_notification_audience: str = ""
+    google_play_notification_email: str = ""
+    stripe_live_mode: bool = False
 
 
 @lru_cache

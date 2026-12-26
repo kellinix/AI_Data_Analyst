@@ -13,7 +13,8 @@ from typing import Any, Literal
 import duckdb
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.analytics.category_values import category_expression, category_label
+from app.analytics.category_values import category_expression, category_filter_value, category_label
+from app.analytics.labels import reader_label
 from app.analytics.live_filter import build_where_clause, validate_filters
 from app.analytics.plain_language import plain_english
 from app.analytics.record_context import identifying_columns, record_context, record_label
@@ -31,12 +32,14 @@ class ComparisonFilter(BaseModel):
 
 class ComparisonPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    aggregation: Literal["sum", "average", "count", "distinct_count", "weighted_average"]
+    aggregation: Literal["sum", "average", "count", "distinct_count", "weighted_average", "retention"]
     column: str | None = None
     group_by: str | None = None
     weight_column: str | None = None
     date_bucket: Literal["day", "month", "year"] | None = None
     filters: list[ComparisonFilter] = Field(default_factory=list, max_length=8)
+    cohort_filters: list[ComparisonFilter] = Field(default_factory=list, max_length=8)
+    return_filters: list[ComparisonFilter] = Field(default_factory=list, max_length=8)
     order: Literal["desc", "asc"] = "desc"
     limit: int = Field(default=10, ge=1, le=50)
 
@@ -54,8 +57,7 @@ class EntryRequest(BaseModel):
 
 
 def label(column: Any) -> str:
-    text = str(column or "entries").replace("_", " ")
-    return re.sub(r"\bpct\b", "percentage", re.sub(r"\bavg\b", "average", text, flags=re.I), flags=re.I)
+    return reader_label(str(column or "entries"))
 
 
 def _schema(metadata: dict) -> dict[str, dict]:
@@ -72,6 +74,20 @@ def evidence_revision(analysis_id: Any, rows: int | None, metadata: dict) -> str
 
 def validate_plan(plan: ComparisonPlan, metadata: dict) -> tuple[str, str | None, list[dict]]:
     schema = _schema(metadata)
+    if plan.aggregation == "retention":
+        entity = schema.get(plan.column or "")
+        if not entity or entity.get("analysis_role") not in {"identifier", "dimension"}:
+            raise ValueError("Retention needs a recorded entity identifier, such as customer ID.")
+        if plan.group_by or plan.weight_column or plan.date_bucket:
+            raise ValueError("Retention compares distinct entities in two cohorts without grouping or weights.")
+        if not plan.cohort_filters or not plan.return_filters:
+            raise ValueError("Choose both the starting cohort and the return cohort for retention.")
+        validate_filters([f.model_dump() for f in plan.return_filters], list(schema.values()))
+        filters = validate_filters([f.model_dump() for f in [*plan.filters, *plan.cohort_filters]], list(schema.values()))
+        entity_expression = f"NULLIF(TRIM(CAST({quote(plan.column)} AS VARCHAR)), '')"
+        return entity_expression, None, filters
+    if plan.cohort_filters or plan.return_filters:
+        raise ValueError("Cohort filters require a retention calculation.")
     from app.analytics.survey_context import survey_fields
     survey = survey_fields(list(schema.values()))
     if survey and plan.column == survey["percentage"] and plan.aggregation in {"average", "weighted_average"}:
@@ -143,7 +159,8 @@ async def _load(analysis: Any) -> tuple[duckdb.DuckDBPyConnection, int, bool]:
             expected_rows = analysis.row_count
         if expected_rows is not None and rows != expected_rows:
             raise ValueError("The saved file's entry count has changed. Analyse it again before comparing entries.")
-        return conn, rows, truncated or bool(saved_sample.get("sample_truncated"))
+        source_sample = ((analysis.metadata_ or {}).get("upload_context") or {}).get("source_sample_truncated")
+        return conn, rows, truncated or bool(saved_sample.get("sample_truncated")) or bool(source_sample)
     except Exception:
         conn.close()
         raise
@@ -162,15 +179,26 @@ def _cell(value: Any) -> Any:
 
 
 def _scope(analysis: Any, rows: int, truncated: bool) -> str:
-    text = (f"Based on the first {rows:,} imported entries, not the whole file."
-            if truncated else f"Based on {rows:,} entries in this report.")
+    plural = (record_context(analysis.metadata_ or {}) or {}).get("plural", "entries")
+    text = (f"Based on the first {rows:,} imported {plural}, not the whole file."
+            if truncated else f"Based on {rows:,} {plural} in this report.")
     cleaning = ((analysis.metadata_ or {}).get("upload_context") or {}).get("cleaning") or {}
     if cleaning.get("enabled"):
-        text += " Uses the copy after cleaning; entry numbers refer to that copy."
+        text += " Uses the copy after cleaning. Entry numbers refer to that copy."
     return text
 
 
-async def compare(analysis: Any, plan: ComparisonPlan) -> dict[str, Any]:
+def _filter_description(selected: dict) -> str:
+    name, values = label(selected["column"]), selected["values"]
+    if selected["op"] == "date_between":
+        start, end = (date.fromisoformat(str(value)).strftime("%d %b %Y").lstrip("0") for value in values)
+        return f"{name} was from {start} to {end}"
+    if selected["op"] == "between":
+        return f"{name} was between {values[0]} and {values[1]}"
+    return f"{name} was " + " or ".join(str(value) for value in values)
+
+
+async def compare(analysis: Any, plan: ComparisonPlan, *, resolve_categories: bool = False) -> dict[str, Any]:
     expression, group, filters = validate_plan(plan, analysis.metadata_ or {})
     from app.analytics.admission_context import is_admission
     from app.analytics.survey_context import survey_fields
@@ -178,13 +206,19 @@ async def compare(analysis: Any, plan: ComparisonPlan) -> dict[str, Any]:
     percentage = plan.column == "chance_of_admit" and plan.aggregation in {"average", "weighted_average"} and is_admission(list(_schema(analysis.metadata_ or {}).values()))
     if percentage:
         expression = f"100.0 * ROUND(({expression}), 12)"
-    where, params = build_where_clause(filters)
-    if survey and plan.column == survey["percentage"]:
-        exclude_average = f"LOWER(CAST({quote(survey['country'])} AS VARCHAR)) <> 'average'"
-        where = f"({where}) AND {exclude_average}" if where else exclude_average
-    clause = f" WHERE {where}" if where else ""
     conn, rows, truncated = await _load(analysis)
     try:
+        _check_relationship_fields(conn, analysis.metadata_ or {}, plan)
+        if resolve_categories:
+            plan = _resolve_category_filters(conn, plan)
+            _expression, _group, filters = validate_plan(plan, analysis.metadata_ or {})
+        if plan.aggregation == "retention":
+            return _retention_result(conn, analysis, plan, expression, filters, rows, truncated)
+        where, params = build_where_clause(filters)
+        if survey and plan.column == survey["percentage"]:
+            exclude_average = f"LOWER(CAST({quote(survey['country'])} AS VARCHAR)) <> 'average'"
+            where = f"({where}) AND {exclude_average}" if where else exclude_average
+        clause = f" WHERE {where}" if where else ""
         matched = conn.execute("SELECT COUNT(*) FROM data" + clause, params).fetchone()[0]
         supplied = "COUNT(*)" if plan.column is None else f"COUNT({quote(plan.column)})"
         if plan.aggregation == "weighted_average":
@@ -222,16 +256,18 @@ async def compare(analysis: Any, plan: ComparisonPlan) -> dict[str, Any]:
         if survey and plan.column == survey["percentage"]:
             note += " Supplied Average rows are excluded; these are country percentages, not an overall population estimate."
         if filters:
-            note += f" Selected filters match {matched:,} entries."
-            note += " Filters: " + "; ".join(f"{label(f['column'])}: {', '.join(str(v) for v in f['values'])}" for f in filters) + "."
+            note += f" Your choices selected {matched:,} entries."
+            note += " We used entries where " + ", and ".join(_filter_description(f) for f in filters) + "."
         if group_count > len(groups):
             note += f" Showing {len(groups)} of {group_count} groups, ordered by the result."
         if plan.aggregation == "weighted_average":
-            note += f" Entries with higher {label(plan.weight_column)} count more toward this average; only positive weights are used."
+            note += f" Entries with a larger {label(plan.weight_column)} have more say in this average. Only weights above zero are used."
         if plan.aggregation == "distinct_count":
-            note += " Different recorded values are counted separately; identity is not independently checked."
-        if plan.aggregation in {"sum", "average"}:
-            note += " Blank values are left out of the calculation."
+            note += " We counted each different value once. We have not checked who or what each value belongs to."
+        if plan.aggregation == "sum":
+            note += f" We added the filled-in numbers for {label(plan.column)}. Blank values are left out of the calculation."
+        if plan.aggregation == "average":
+            note += f" We added the filled-in numbers for {label(plan.column)}. Then we divided by how many numbers there were. Blank values are left out of the calculation."
         answer = "\n\n".join(lines)
         if group:
             title += f" by {label(plan.group_by)}"
@@ -245,11 +281,125 @@ async def compare(analysis: Any, plan: ComparisonPlan) -> dict[str, Any]:
         response = {"title": title, "answer": answer, "scope": note, "groups": groups, "ranking": ranking,
                 "evidence_revision": evidence_revision(analysis.id, analysis.row_count, analysis.metadata_ or {}),
                 "matched_entries": matched, "group_count": group_count, "plan": plan.model_dump(),
+                "record_context": record_context(analysis.metadata_ or {}),
                 "calculation": expression, "source": "analysed_file", "sample_truncated": truncated, "value_unit": "%" if percentage else None}
         response["answer"] = comparison_answer(response)
         return response
     finally:
         conn.close()
+
+
+class ComparisonUnavailable(ValueError):
+    """A requested comparison needs clarification or repaired source evidence."""
+
+
+class RelationshipUnavailable(ComparisonUnavailable):
+    """Fields on disconnected record types cannot establish a zero result."""
+
+
+def _resolve_category_filters(conn: duckdb.DuckDBPyConnection, plan: ComparisonPlan) -> ComparisonPlan:
+    """Resolve model label casing only when the recorded category is unique.
+
+    Dashboard slicers retain exact matching. Model-authored filters are checked
+    against the analysed file, never accepted as evidence of a missing cohort.
+    """
+    resolved = plan.model_dump()
+    for name in ("filters", "cohort_filters", "return_filters"):
+        for selected in resolved[name]:
+            if selected["op"] != "in":
+                continue
+            column = selected["column"]
+            expression = category_expression(column)
+            values = []
+            for value in selected["values"]:
+                exact = category_filter_value(column, value)
+                if conn.execute(f"SELECT EXISTS(SELECT 1 FROM data WHERE {expression} = ?)", [exact]).fetchone()[0]:
+                    values.append(value)
+                    continue
+                matches = conn.execute(
+                    f"SELECT DISTINCT {expression} FROM data WHERE LOWER(TRIM({expression})) = LOWER(TRIM(?)) LIMIT 2",
+                    [exact]).fetchall()
+                if len(matches) != 1:
+                    reason = "matches multiple recorded categories" if matches else "does not match a recorded category"
+                    raise ComparisonUnavailable(f"The requested {label(column)} value {str(value)!r} {reason}. Choose the exact category shown in this report.")
+                values.append(matches[0][0])
+            selected["values"] = values
+    return ComparisonPlan.model_validate(resolved)
+
+
+def _check_relationship_fields(conn: duckdb.DuckDBPyConnection, metadata: dict, plan: ComparisonPlan) -> None:
+    context = metadata.get("upload_context") or {}
+    if not context.get("combined") or context.get("combine_strategy") not in {None, "portfolio"}:
+        return
+    fields = list(dict.fromkeys(c for c in [plan.column, plan.group_by, plan.weight_column,
+        *[f.column for f in [*plan.filters, *plan.cohort_filters, *plan.return_filters]]] if c))
+    if len(fields) < 2:
+        return
+    predicates = [f"{quote(c)} IS NOT NULL AND TRIM(CAST({quote(c)} AS VARCHAR)) <> ''" for c in fields]
+    together = " AND ".join(f"({p})" for p in predicates)
+    if conn.execute(f"SELECT EXISTS(SELECT 1 FROM data WHERE {together})").fetchone()[0]:
+        return
+    if all(conn.execute(f"SELECT EXISTS(SELECT 1 FROM data WHERE {p})").fetchone()[0] for p in predicates):
+        raise RelationshipUnavailable(
+            "These fields are stored on separate record types in this older combined report. "
+            "Re-analyse the original files to verify their identifier relationship before comparing them."
+        )
+
+
+def _cohort_label(filters: list[ComparisonFilter], fallback: str) -> str:
+    periods = [selected for selected in filters if selected.op == "date_between"]
+    if len(periods) == 1:
+        start, end = periods[0].values
+        year = str(start)[:4]
+        if start == f"{year}-01-01" and end == f"{year}-12-31":
+            return year
+    return fallback
+
+
+def _retention_result(conn: duckdb.DuckDBPyConnection, analysis: Any, plan: ComparisonPlan,
+                      entity: str, baseline_filters: list[dict], rows: int, truncated: bool) -> dict:
+    schema = list(_schema(analysis.metadata_ or {}).values())
+    return_filters = validate_filters([f.model_dump() for f in [*plan.filters, *plan.return_filters]], schema)
+    baseline_where, baseline_params = build_where_clause(baseline_filters)
+    return_where, return_params = build_where_clause(return_filters)
+    valid = f"{entity} IS NOT NULL AND LOWER({entity}) <> 'unknown'"
+    # Distinct sets prevent multiple transactions from counting an entity twice.
+    cte = (f"WITH baseline AS (SELECT DISTINCT {entity} AS entity FROM data WHERE ({baseline_where}) AND {valid}), "
+           f"return_cohort AS (SELECT DISTINCT {entity} AS entity FROM data WHERE ({return_where}) AND {valid}) ")
+    denominator, numerator = conn.execute(cte +
+        "SELECT COUNT(*), COUNT(return_cohort.entity) FROM baseline LEFT JOIN return_cohort USING (entity)",
+        [*baseline_params, *return_params]).fetchone()
+    matched, supplied = conn.execute(
+        f"SELECT COUNT(*), COUNT(CASE WHEN {valid} THEN 1 END) FROM data WHERE {baseline_where}",
+        baseline_params).fetchone()
+    value = 100.0 * numerator / denominator if denominator else None
+    items = f"{label(plan.column)}s" if label(plan.column).endswith(" ID") else f"different {label(plan.column)} values"
+    first = _cohort_label(plan.cohort_filters, "the first group")
+    second = _cohort_label(plan.return_filters, "the second group")
+    title = f"How many {items} appear in both groups"
+    answer = (f"{numerator:,} of {denominator:,} {items} in {first} "
+              f"also appear in {second} ({value:.1f}%).") if denominator else (
+                  "The first group has no filled-in values to count, so its percentage is unavailable.")
+    if value is not None and 1 <= value <= 99:
+        answer += f" That is about {value:.0f} out of every 100."
+    scope = _scope(analysis, rows, truncated)
+    scope += f" We counted each different {label(plan.column)} once in each group. Blank values and values marked 'unknown' were left out."
+    if re.search(r"(?:^|[\s_])(id|key|code)$", str(plan.column), re.I):
+        scope += " An ID is a code in your file. We have not checked who or what each code belongs to."
+    if denominator:
+        scope += f" We divided {numerator:,} by {denominator:,} and multiplied by 100 to get the percentage."
+    for description, selected in (("first", baseline_filters), ("second", return_filters)):
+        scope += f" In the {description} group, " + ", and ".join(_filter_description(f) for f in selected) + "."
+    return {
+        "title": title, "answer": answer, "scope": scope,
+        "groups": [{"group": None, "group_value": None, "value": value,
+                    "entries": matched, "supplied_values": supplied}],
+        "cohort": {"baseline_entities": denominator, "returning_entities": numerator},
+        "ranking": None, "matched_entries": matched, "group_count": 1,
+        "evidence_revision": evidence_revision(analysis.id, analysis.row_count, analysis.metadata_ or {}),
+        "plan": plan.model_dump(), "calculation": "100 * distinct intersecting entities / distinct starting entities",
+        "source": "analysed_file", "sample_truncated": truncated, "value_unit": "%",
+    }
 
 
 def comparison_answer(result: dict) -> str:
@@ -270,9 +420,11 @@ def comparison_answer(result: dict) -> str:
                    "runner_up": groups[1] if len(groups) > 1 else None}
     operation = plan.get("aggregation")
     measure = label(plan.get("column"))
-    metric = {"sum": f"total {measure}", "average": f"average {measure} per entry",
+    context = result.get("record_context") or {}
+    singular, plural = context.get("singular", "entry"), context.get("plural", "entries")
+    metric = {"sum": f"total {measure}", "average": f"average {measure} per {singular}",
               "weighted_average": f"{measure}, weighted by {label(plan.get('weight_column'))}",
-              "count": "number of entries", "distinct_count": f"number of different {measure} values"}.get(operation)
+              "count": f"number of {plural}", "distinct_count": f"number of different {measure} values"}.get(operation)
     if metric is None:
         return result.get("answer", "")
     suffix = result.get("value_unit") or ""
@@ -446,6 +598,8 @@ async def entries(analysis: Any, request: EntryRequest) -> dict[str, Any]:
             raise ValueError("Choose a comparison first.")
         _expression, group, filters = validate_plan(request.comparison, metadata)
         predicate, params = build_where_clause(filters)
+        if request.comparison.aggregation == "retention":
+            predicate = f"({predicate}) AND {_expression} IS NOT NULL AND LOWER({_expression}) <> 'unknown'"
         if group and request.group_value is not None:
             predicate = (predicate + " AND " if predicate else "") + f"{group} = ?"
             params.append(request.group_value)
@@ -461,6 +615,8 @@ async def entries(analysis: Any, request: EntryRequest) -> dict[str, Any]:
         expected = spec.get("expected")
     conn, rows, truncated = await _load(analysis)
     try:
+        if request.comparison:
+            _check_relationship_fields(conn, metadata, request.comparison)
         columns = list(schema)
         # Entry numbers describe positions in the analysed copy, never Excel
         # row numbers. Exact-repeat numbering excludes the first copy.
@@ -485,6 +641,8 @@ async def entries(analysis: Any, request: EntryRequest) -> dict[str, Any]:
             values = {c: _cell(v) for c, v in zip(shown, row[1:], strict=True)}
             records.append({"entry_number": row[0], "record_label": record_label(values, schema, context, row[0]), "values": values})
         scope = _scope(analysis, rows, truncated)
+        if request.comparison and request.comparison.aggregation == "retention":
+            scope += " Shows entries from the first group with a filled-in ID. One ID can appear on several entries. We count it only once when working out the percentage."
         if context:
             scope = scope.replace("entry numbers", "record positions").replace("entries", context["plural"])
         return {"matched_entries": matched, "offset": request.offset, "limit": request.limit,

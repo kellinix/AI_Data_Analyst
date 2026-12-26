@@ -27,6 +27,28 @@ _IMPORTANCE_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 _KNOWN_CURRENCY_SYMBOLS = {"USD": "$", "GBP": "£", "EUR": "€", "JPY": "¥"}
 
 
+def _format_metric_value(data: dict[str, Any]) -> str:
+    value = data.get("value")
+    if not isinstance(value, int | float):
+        return str(value) if value is not None else "N/A"
+    if data.get("is_currency"):
+        formatted = f"{_currency_prefix(data)}{value:,.2f}"
+    elif float(value).is_integer():
+        formatted = f"{value:,.0f}"
+    else:
+        # Keep small fractional measures visible instead of rounding them to
+        # zero or one. Numeric values in Excel retain their full precision.
+        decimals = 2 if abs(value) >= 0.01 else 6
+        formatted = f"{value:,.{decimals}f}".rstrip("0").rstrip(".")
+        if float(formatted.replace(",", "")) == 0 and value != 0:
+            formatted = f"{value:.3g}"
+    if data.get("is_percent"):
+        formatted += "%"
+    if data.get("unit") == "million":
+        formatted += " million"
+    return formatted
+
+
 def _currency_prefix(data: dict[str, Any]) -> str:
     code = str(data.get("currency") or "").upper()
     symbol = data.get("currency_symbol") or _KNOWN_CURRENCY_SYMBOLS.get(code)
@@ -86,7 +108,7 @@ def build_pdf_report(
     story.append(Spacer(1, 12))
 
     if summary:
-        story.append(Paragraph("Executive Summary", heading))
+        story.append(Paragraph("What your data shows", heading))
         for line in summary.splitlines():
             if line.strip():
                 story.append(Paragraph(escape(line.strip()), body))
@@ -113,21 +135,11 @@ def build_pdf_report(
         rows = [["Metric", "Value"]]
         for kpi in kpis:
             data = kpi.get("data") or {}
-            value = data.get("value")
-            is_currency = data.get("is_currency")
-            formatted = (
-                f"{_currency_prefix(data)}{value:,.2f}" if is_currency and isinstance(value, int | float)
-                else f"{value:,.2f}".rstrip("0").rstrip(".")
-                if data.get("unit") == "million" and isinstance(value, int | float)
-                else f"{value:,.0f}" if isinstance(value, int | float)
-                else str(value) if value is not None else "N/A"
-            )
-            if data.get("unit") == "million" and isinstance(value, int | float):
-                formatted += " million"
+            formatted = _format_metric_value(data)
             rows.append([kpi.get("title", ""), formatted])
         table = Table(rows, colWidths=[9 * cm, 6 * cm])
         table.setStyle(_table_style())
-        story.append(KeepTogether([Paragraph("Key Metrics", heading), table]))
+        story.append(KeepTogether([Paragraph("Important numbers", heading), table]))
 
     findings = _finding_insights(insights)
     if findings:
@@ -195,7 +207,7 @@ def build_excel_report(
     overview.write(2, 0, "Information fields")
     overview.write(2, 1, column_count if column_count is not None else "Unknown")
     if summary:
-        overview.write(4, 0, "Executive summary")
+        overview.write(4, 0, "What your data shows")
         overview.write(4, 1, summary, wrap_fmt)
         overview.set_row(4, 60)
     if limitations:

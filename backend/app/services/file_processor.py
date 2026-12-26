@@ -114,7 +114,9 @@ class FileProcessor:
                 sheet_id=0,
                 has_header=False,
                 read_options={"n_rows": self.SAMPLE_ROWS + 1},
-                infer_schema_length=1000,
+                # A late text/error cell must remain visible to the cleaning
+                # audit, rather than being lost to a numeric sample inference.
+                infer_schema_length=None,
             )
             parser_report = {}
             df = self._normalize_excel_sheets(sheets, parser_report)
@@ -324,12 +326,34 @@ class FileProcessor:
         # Retain source gaps before placeholder labels or estimates hide them.
         from app.analytics.data_quality import _quality_score, _ratio_severity
 
-        source = self._trim_text_values(df)
-        source_issues = [
-            {"type": "missing_values", "column": column, "severity": _ratio_severity(count / max(df.height, 1)),
-             "affected_rows": count, "description": f"{count:,} source values are missing ({count / max(df.height, 1):.1%})"}
-            for column in source.columns if _standardize_column_name(column) not in {"notes", "note", "comments", "comment", "remarks"} and (count := source[column].null_count())
-        ]
+        source_issues = []
+        for column in df.columns:
+            if _standardize_column_name(column) in {"notes", "note", "comments", "comment", "remarks"}:
+                continue
+            series = df[column]
+            blanks = series.null_count()
+            markers: dict[str, int] = {}
+            if series.dtype == pl.String:
+                for value in series.drop_nulls().to_list():
+                    text = value.strip()
+                    if not text:
+                        blanks += 1
+                    elif text.lower() in _MISSING_TEXT_VALUES:
+                        markers[text] = markers.get(text, 0) + 1
+            if blanks:
+                source_issues.append({
+                    "type": "missing_values", "column": column, "provenance": "literal_blank",
+                    "severity": _ratio_severity(blanks / max(df.height, 1)), "affected_rows": blanks,
+                    "description": f"{blanks:,} cells are blank in the source file.",
+                })
+            if markers:
+                count = sum(markers.values())
+                source_issues.append({
+                    "type": "missing_value_markers", "column": column, "provenance": "supplied_marker",
+                    "severity": _ratio_severity(count / max(df.height, 1)), "affected_rows": count,
+                    "markers": [{"value": value, "count": n} for value, n in sorted(markers.items())],
+                    "description": f"{count:,} source cells contain missing-value markers; these were not blank cells.",
+                })
         report["source_quality"] = {
             "score": _quality_score(df.height, source_issues), "issues": source_issues,
             "input_rows": df.height,
@@ -368,6 +392,17 @@ class FileProcessor:
             report["date_normalization"] = date_report
             if converted_dates:
                 report["steps"].append("normalized_dates")
+            invalid_dates = [
+                {"type": "invalid_date_values", "column": item["column"],
+                 "severity": _ratio_severity(item["failed_values"] / max(df.height, 1)),
+                 "affected_rows": item["failed_values"], "examples": item["failed_examples"],
+                 "description": f"{item['failed_values']:,} nonblank values could not be parsed as dates; left empty, not original blanks."}
+                for item in date_report["columns"] if item.get("failed_values")
+            ]
+            if invalid_dates:
+                source_issues.extend(invalid_dates)
+                report["steps"].append("recorded_invalid_date_values")
+                report["source_quality"]["score"] = _quality_score(df.height, source_issues)
 
         withheld_columns: set[str] = set()
         if options["parse_currency_percent"]:
@@ -382,6 +417,18 @@ class FileProcessor:
             report["withheld_value_columns"] = sorted(withheld_columns)
             if converted_numeric:
                 report["steps"].append("parsed_currency_percentage_numbers")
+            invalid_issues = [
+                {"type": "invalid_numeric_values", "column": item["column"],
+                 "severity": _ratio_severity(item["invalid_values"] / max(df.height, 1)),
+                 "affected_rows": item["invalid_values"],
+                 "examples": item["invalid_examples"],
+                 "description": f"{item['invalid_values']:,} nonblank values could not be parsed as numbers; left empty, not original blanks."}
+                for item in converted_numeric if item.get("invalid_values")
+            ]
+            if invalid_issues:
+                report["steps"].append("recorded_invalid_numeric_values")
+                source_issues.extend(invalid_issues)
+                report["source_quality"]["score"] = _quality_score(df.height, source_issues)
 
         if options["missing_data_strategy"] == "smart":
             before_rows = cleaned.height
@@ -499,6 +546,7 @@ class FileProcessor:
                         "detected_currency": _looks_like_currency_column(column, series),
                         "detected_percent": _looks_like_percentage_column(column, series),
                         "withheld_values": withheld_count,
+                        **_numeric_parse_audit(values, parsed_values),
                     }
                 )
                 continue
@@ -527,6 +575,7 @@ class FileProcessor:
                         "detected_currency": _looks_like_currency_column(column, series),
                         "detected_percent": _looks_like_percentage_column(column, series),
                         "withheld_values": withheld_count,
+                        **_numeric_parse_audit(values, numeric.to_list()),
                     }
                 )
         if expressions:
@@ -695,6 +744,7 @@ class FileProcessor:
     def _normalize_date_columns(
         self,
         df: pl.DataFrame,
+        *, lossless_only: bool = False,
     ) -> tuple[pl.DataFrame, list[str], dict[str, Any]]:
         expressions = []
         converted: list[str] = []
@@ -712,7 +762,7 @@ class FileProcessor:
 
             parsed_series, parsed_report = _parse_mixed_datetime_series(df[column], column)
             parsed_count = parsed_series.drop_nulls().len() if parsed_series is not None else 0
-            if parsed_count / non_null >= 0.7:
+            if parsed_count / non_null >= 0.7 and (not lossless_only or parsed_count == non_null):
                 expressions.append(parsed_series.alias(column))
                 converted.append(column)
                 report["columns"].append(parsed_report)
@@ -824,7 +874,7 @@ class FileProcessor:
         header_index = self._detect_header_row(df)
         if header_index is None:
             normalized = self._cast_numeric_like_columns(df)
-            return self._normalize_date_columns(normalized)[0]
+            return self._normalize_date_columns(normalized, lossless_only=True)[0]
 
         header_values = df.row(header_index)
         names = self._make_column_names(header_values)
@@ -834,7 +884,7 @@ class FileProcessor:
             pl.any_horizontal([pl.col(col).is_not_null() for col in normalized.columns])
         )
         normalized = self._cast_numeric_like_columns(normalized)
-        return self._normalize_date_columns(normalized)[0]
+        return self._normalize_date_columns(normalized, lossless_only=True)[0]
 
     def _normalize_excel_sheets(
         self, sheets: pl.DataFrame | dict[str, pl.DataFrame], parser_report: dict[str, Any] | None = None
@@ -874,6 +924,15 @@ class FileProcessor:
             return pl.DataFrame()
         if len(frames) == 1:
             return frames[0]
+        # Workbooks can contain the same fact/lookup layout as separate uploads.
+        # Validate complete lookup keys before the legacy one-to-one sheet merge.
+        if all(frame.height <= self.SAMPLE_ROWS for frame in frames):
+            from app.services.relational_files import enrich_related_files
+
+            enriched, resolution = enrich_related_files(frames)
+            if enriched is not None:
+                report["relationship_resolution"] = {**resolution, "sheet_names": names}
+                return enriched
         joined = self._join_sheets_by_common_dimensions(frames)
         if joined is not None:
             return joined
@@ -1051,6 +1110,8 @@ class FileProcessor:
             if _looks_like_identifier_column(column):
                 continue
 
+            if _looks_like_date_column(_standardize_column_name(column), series):
+                continue
             cleaned = series.str.replace_all(",", "").str.strip_chars()
             numeric = cleaned.cast(pl.Float64, strict=False)
             non_null = series.drop_nulls().len()
@@ -1062,7 +1123,10 @@ class FileProcessor:
             # gaps: imputed, or enough to drop the row entirely.
             if _has_withheld_values(series):
                 continue
-            if non_null and numeric_count / non_null >= 0.85:
+            # Only lossless inference is allowed before the cleaning audit.
+            # Mixed numeric/text fields stay intact until clean_dataframe has
+            # captured original blanks and can record each failed conversion.
+            if non_null and numeric_count == non_null:
                 # Whole-number columns become integers so codes and counts
                 # don't render as "2.0" in labels, charts, and stats.
                 values = numeric.drop_nulls()
@@ -1148,7 +1212,7 @@ class FileProcessor:
             self._combine_uploaded_files_sync,
             uploaded_files,
             output_path,
-            relationship_context or {},
+            {} if relationship_context is None else relationship_context,
         )
 
     def _combine_uploaded_files_sync(
@@ -1158,9 +1222,12 @@ class FileProcessor:
         relationship_context: dict[str, Any],
     ) -> dict[str, Any]:
         frames = []
+        source_samples = []
         for uploaded_file in uploaded_files:
             extension = Path(uploaded_file.storage_path).suffix.lower()
-            frame = self._read_file(uploaded_file.storage_path, extension)
+            frame, truncated = self._read_file_ex(uploaded_file.storage_path, extension)
+            source_samples.append({"name": uploaded_file.original_filename,
+                                   "row_count": len(frame), "truncated": truncated})
             if frame.is_empty():
                 continue
             frame = frame.with_columns(
@@ -1168,6 +1235,8 @@ class FileProcessor:
             )
             frames.append(frame)
 
+        relationship_context["source_samples"] = source_samples
+        relationship_context["source_sample_truncated"] = any(item["truncated"] for item in source_samples)
         if not frames:
             combined = pl.DataFrame()
         else:
@@ -1182,8 +1251,23 @@ class FileProcessor:
         frames: list[pl.DataFrame],
         relationship_context: dict[str, Any],
     ) -> pl.DataFrame:
+        from app.services.relational_files import enrich_related_files
+
+        if relationship_context.get("source_sample_truncated"):
+            relationship_context["combine_strategy"] = "portfolio"
+            relationship_context["relationship_resolution"] = {
+                "status": "unresolved",
+                "reason": "Source tables were sampled. Identifier uniqueness across the full lookup cannot be verified, so different record types were appended without joining.",
+            }
+            return pl.concat(frames, how="diagonal_relaxed")
+        enriched, resolution = enrich_related_files(frames)
+        relationship_context["relationship_resolution"] = resolution
+        if enriched is not None:
+            relationship_context["combine_strategy"] = "relational"
+            return enriched
         combine_strategy = relationship_context.get("combine_strategy", "portfolio")
         if combine_strategy != "join":
+            relationship_context["combine_strategy"] = "portfolio"
             return pl.concat(frames, how="diagonal_relaxed")
 
         suggestion = _top_relationship_suggestion(relationship_context)
@@ -1196,6 +1280,13 @@ class FileProcessor:
                 suggested_columns if isinstance(suggested_columns, list) else [],
             )
             if join_columns:
+                if any(frame.select(join_columns).n_unique() != len(frame) for frame in frames):
+                    relationship_context["combine_strategy"] = "portfolio"
+                    relationship_context["relationship_resolution"] = {
+                        "status": "unresolved",
+                        "reason": "The proposed join repeats keys on both sides or has ambiguous record grain. Files were appended without aggregating or multiplying transactions.",
+                    }
+                    return pl.concat(frames, how="diagonal_relaxed")
                 prepared = self._prepare_join_frames(frames, join_columns)
                 combined = prepared[0]
                 for frame in prepared[1:]:
@@ -1279,6 +1370,19 @@ def _is_numeric_text(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _numeric_parse_audit(values: list[Any], parsed: list[Any]) -> dict[str, Any]:
+    invalid = [
+        (index + 1, str(value))
+        for index, (value, number) in enumerate(zip(values, parsed, strict=True))
+        if value is not None and str(value).strip().lower() not in _MISSING_TEXT_VALUES
+        and number is None and not _looks_like_withheld_value(str(value))
+    ]
+    return {
+        "invalid_values": len(invalid),
+        "invalid_examples": [{"table_row": row, "value": value[:200]} for row, value in invalid[:5]],
+    }
 
 
 def _parse_numeric_text_value(value: Any) -> float | None:
@@ -1500,17 +1604,21 @@ def _looks_like_date_column(normalized_name: str, series: pl.Series) -> bool:
     sample = [str(value).strip() for value in series.drop_nulls().head(20).to_list()]
     if not sample:
         return False
-    date_like = sum(_looks_like_date_value(value) for value in sample)
+    # Bare eight-digit values require a date name; account/product IDs often
+    # have the same shape. The T separator is stronger timestamp evidence.
+    date_like = sum(_looks_like_date_value(value, allow_compact_date=name_hint) for value in sample)
     return date_like / len(sample) >= (0.5 if name_hint else 0.7)
 
 
-def _looks_like_date_value(value: str) -> bool:
+def _looks_like_date_value(value: str, *, allow_compact_date: bool = False) -> bool:
     if len(value) < 6 or len(value) > 64:
         return False
     return bool(
         re.search(r"\d{1,4}[-/]\d{1,2}[-/]\d{1,4}", value)
         or re.search(r"\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4}", value)
         or re.search(r"\d{4}-\d{2}-\d{2}T", value)
+        or re.fullmatch(r"\d{8}T\d{6}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?", value, re.IGNORECASE)
+        or allow_compact_date and re.fullmatch(r"\d{8}", value)
     )
 
 
@@ -1557,6 +1665,9 @@ def _parse_mixed_datetime_series(
         "strategy": strategy,
         "parsed_values": parsed_count,
         "failed_values": int(len([value for value in normalized_values if value]) - parsed_count),
+        "failed_examples": [{"table_row": index, "value": value[:160]}
+                            for index, (value, converted) in enumerate(zip(normalized_values, parsed, strict=True), 1)
+                            if value and pd.isna(converted)][:5],
         "standard": "UTC datetime" if has_time_or_timezone else "YYYY-MM-DD",
     }
     if parsed_count == 0:
@@ -1596,7 +1707,7 @@ def _to_datetime_mixed(values: pd.Series, *, dayfirst: bool) -> pd.Series:
 
 def _has_time_or_timezone(value: str) -> bool:
     stripped = value.strip()
-    has_time = bool(re.search(r"\d{1,2}:\d{2}", stripped))
+    has_time = bool(re.search(r"\d{1,2}:\d{2}", stripped) or re.match(r"^\d{8}T\d{6}", stripped, re.IGNORECASE))
     has_timezone = bool(re.search(r"(Z|[+-]\d{2}:?\d{2})$", stripped, re.IGNORECASE))
     has_timezone_word = "utc" in stripped.lower() or "gmt" in stripped.lower()
     return has_time or ((has_timezone or has_timezone_word) and ("T" in stripped or has_time))
